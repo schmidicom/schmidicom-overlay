@@ -2,7 +2,7 @@
 # Distributed under the terms of the GNU General Public License v2
 
 EAPI=8
-PYTHON_COMPAT=( python3_{11..14} )
+PYTHON_COMPAT=( python3_{11..15} )
 inherit python-single-r1 meson-multilib tmpfiles udev
 
 DESCRIPTION="PC/SC Architecture smartcard middleware library"
