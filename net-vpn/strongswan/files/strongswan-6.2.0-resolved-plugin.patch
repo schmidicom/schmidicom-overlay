@@ -1,0 +1,1841 @@
+From 6e15b3a4f5b491945cc3e7e929d1053d13ffdd3f Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Fri, 18 Dec 2026 15:31:18 +0100
+Subject: [PATCH] charon: Add resolved plugin to install DNS servers via
+ systemd-resolved
+
+Installs DNS servers and domains received from the server via the D-Bus
+API of systemd-resolved on the interface the virtual IP was installed on.
+---
+ conf/Makefile.am                              |    1 +
+ conf/plugins/resolved.opt                     |   37 +
+ configure.ac                                  |   10 +
+ src/libcharon/Makefile.am                     |    7 +
+ src/libcharon/plugins/resolved/Makefile.am    |   20 +
+ .../plugins/resolved/resolved_handler.c       | 1438 +++++++++++++++++
+ .../plugins/resolved/resolved_handler.h       |   56 +
+ .../plugins/resolved/resolved_plugin.c        |  107 ++
+ .../plugins/resolved/resolved_plugin.h        |   42 +
+ 9 files changed, 1718 insertions(+)
+ create mode 100644 conf/plugins/resolved.opt
+ create mode 100644 src/libcharon/plugins/resolved/Makefile.am
+ create mode 100644 src/libcharon/plugins/resolved/resolved_handler.c
+ create mode 100644 src/libcharon/plugins/resolved/resolved_handler.h
+ create mode 100644 src/libcharon/plugins/resolved/resolved_plugin.c
+ create mode 100644 src/libcharon/plugins/resolved/resolved_plugin.h
+
+diff --git a/conf/Makefile.am b/conf/Makefile.am
+index c8e4d59..fbc2630 100644
+--- a/conf/Makefile.am
++++ b/conf/Makefile.am
+@@ -84,6 +84,7 @@ plugins = \
+ 	plugins/radattr.opt \
+ 	plugins/random.opt \
+ 	plugins/resolve.opt \
++	plugins/resolved.opt \
+ 	plugins/revocation.opt \
+ 	plugins/save-keys.opt \
+ 	plugins/socket-default.opt \
+diff --git a/conf/plugins/resolved.opt b/conf/plugins/resolved.opt
+new file mode 100644
+index 0000000..bd9e267
+--- /dev/null
++++ b/conf/plugins/resolved.opt
+@@ -0,0 +1,37 @@
++charon.plugins.resolved.interface
++	Interface to install DNS servers on instead of the virtual IP's interface.
++
++	By default, received DNS servers and domains are installed via
++	systemd-resolved on the interface the (first) virtual IP of the IKE_SA got
++	installed on. This option allows using a fixed interface instead.
++
++charon.plugins.resolved.default_route = auto
++	Whether systemd-resolved uses the link for all DNS queries.
++
++	If set to **yes**, all DNS queries are sent to the received DNS servers.
++	With **no**, only queries for the received or configured domains are. With
++	**auto**, the link is used as default route unless split DNS domains have
++	been received from the server.
++
++charon.plugins.resolved.merge = no
++	Keep DNS servers/domains already configured on the link.
++
++	If enabled, DNS servers and domains already configured on the link are kept
++	(appended to the received ones) while the IKE_SA is established.
++
++charon.plugins.resolved.search_domains = no
++	Use received split DNS domains also as search domains.
++
++	Split DNS domains received via INTERNAL_DNS_DOMAIN (RFC 8598) or Cisco Unity
++	are installed as routing-only domains by default. If enabled, they are also
++	used as search domains.
++
++charon.plugins.resolved.request_domains = yes
++	Request split DNS domains (INTERNAL_DNS_DOMAIN, RFC 8598) via IKEv2.
++
++charon.plugins.resolved.domains
++	Additional domains to install on the link.
++
++	Space or comma separated list of additional domains to install on the link
++	while the IKE_SA is established. Prefix a domain with ~ to make it a
++	routing-only domain, "~." routes all queries to the link.
+diff --git a/configure.ac b/configure.ac
+index 054dca8..e13fe44 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -239,6 +239,7 @@ ARG_ENABL_SET([dhcp],           [enable DHCP based attribute provider plugin.])
+ ARG_ENABL_SET([osx-attr],       [enable OS X SystemConfiguration attribute handler.])
+ ARG_ENABL_SET([p-cscf],         [enable plugin to request P-CSCF server addresses from an ePDG.])
+ ARG_DISBL_SET([resolve],        [disable resolve DNS handler plugin.])
++ARG_ENABL_SET([resolved],       [enable DNS handler plugin using systemd-resolved. Requires libsystemd.])
+ ARG_ENABL_SET([unity],          [enables Cisco Unity extension plugin.])
+ # TNC modules/plugins
+ ARG_ENABL_SET([imc-test],       [enable IMC test module.])
+@@ -1043,6 +1044,12 @@ if test x$systemd = xtrue; then
+ 	LIBS=$saved_LIBS
+ fi
+ 
++if test x$resolved = xtrue; then
++	PKG_CHECK_MODULES(resolved, [libsystemd >= 221])
++	AC_SUBST(resolved_CFLAGS)
++	AC_SUBST(resolved_LIBS)
++fi
++
+ if test x$tss_trousers = xtrue; then
+ 	AC_CHECK_LIB([tspi],[Tspi_Context_Create],[LIBS="$LIBS"],[AC_MSG_ERROR([TrouSerS library libtspi not found])],[])
+ 	AC_CHECK_HEADER([trousers/tss.h],,[AC_MSG_ERROR([TrouSerS header trousers/tss.h not found!])])
+@@ -1524,6 +1531,7 @@ ADD_PLUGIN([kernel-pfroute],       [c charon nm cmd])
+ ADD_PLUGIN([kernel-netlink],       [c charon nm cmd])
+ ADD_PLUGIN([selinux],              [c charon nm cmd])
+ ADD_PLUGIN([resolve],              [c charon cmd])
++ADD_PLUGIN([resolved],             [c charon cmd])
+ ADD_PLUGIN([save-keys],            [c])
+ ADD_PLUGIN([socket-default],       [c charon nm cmd])
+ ADD_PLUGIN([socket-dynamic],       [c charon cmd])
+@@ -1739,6 +1747,7 @@ AM_CONDITIONAL(USE_FARP, test x$farp = xtrue)
+ AM_CONDITIONAL(USE_ADDRBLOCK, test x$addrblock = xtrue)
+ AM_CONDITIONAL(USE_UNITY, test x$unity = xtrue)
+ AM_CONDITIONAL(USE_RESOLVE, test x$resolve = xtrue)
++AM_CONDITIONAL(USE_RESOLVED, test x$resolved = xtrue)
+ AM_CONDITIONAL(USE_ATTR, test x$attr = xtrue)
+ AM_CONDITIONAL(USE_ATTR_SQL, test x$attr_sql = xtrue)
+ AM_CONDITIONAL(USE_COUNTERS, test x$counters = xtrue)
+@@ -2038,6 +2047,7 @@ AC_CONFIG_FILES([
+ 	src/libcharon/plugins/dhcp/Makefile
+ 	src/libcharon/plugins/load_tester/Makefile
+ 	src/libcharon/plugins/resolve/Makefile
++	src/libcharon/plugins/resolved/Makefile
+ 	src/libcharon/plugins/attr/Makefile
+ 	src/libcharon/plugins/attr_sql/Makefile
+ 	src/libcharon/plugins/selinux/Makefile
+diff --git a/src/libcharon/Makefile.am b/src/libcharon/Makefile.am
+index 020c390..68e06c3 100644
+--- a/src/libcharon/Makefile.am
++++ b/src/libcharon/Makefile.am
+@@ -670,6 +670,13 @@ if MONOLITHIC
+ endif
+ endif
+ 
++if USE_RESOLVED
++  SUBDIRS += plugins/resolved
++if MONOLITHIC
++  libcharon_la_LIBADD += plugins/resolved/libstrongswan-resolved.la
++endif
++endif
++
+ if USE_ATTR
+   SUBDIRS += plugins/attr
+ if MONOLITHIC
+diff --git a/src/libcharon/plugins/resolved/Makefile.am b/src/libcharon/plugins/resolved/Makefile.am
+new file mode 100644
+index 0000000..e037d93
+--- /dev/null
++++ b/src/libcharon/plugins/resolved/Makefile.am
+@@ -0,0 +1,20 @@
++AM_CPPFLAGS = \
++	-I$(top_srcdir)/src/libstrongswan \
++	-I$(top_srcdir)/src/libcharon
++
++AM_CFLAGS = \
++	$(PLUGIN_CFLAGS) $(resolved_CFLAGS)
++
++if MONOLITHIC
++noinst_LTLIBRARIES = libstrongswan-resolved.la
++else
++plugin_LTLIBRARIES = libstrongswan-resolved.la
++endif
++
++libstrongswan_resolved_la_SOURCES = \
++	resolved_plugin.h resolved_plugin.c \
++	resolved_handler.h resolved_handler.c
++
++libstrongswan_resolved_la_LIBADD = $(resolved_LIBS)
++
++libstrongswan_resolved_la_LDFLAGS = -module -avoid-version
+diff --git a/src/libcharon/plugins/resolved/resolved_handler.c b/src/libcharon/plugins/resolved/resolved_handler.c
+new file mode 100644
+index 0000000..fa48177
+--- /dev/null
++++ b/src/libcharon/plugins/resolved/resolved_handler.c
+@@ -0,0 +1,1438 @@
++/*
++ * Copyright (C) 2026 strongswan-resolved contributors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation; either version 2 of the License, or (at your
++ * option) any later version.  See <http://www.fsf.org/copyleft/gpl.txt>.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++ * or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++ * for more details.
++ */
++
++/*
++ * How it works
++ * ------------
++ * 1. charon processes the configuration payload of the server. For every
++ *    DNS related attribute it calls handle(), we only remember the data in
++ *    an entry for the IKE_SA (nothing is installed yet, because the virtual
++ *    IP is not installed at that point).
++ * 2. After the virtual IPs got installed, charon invokes the handle_vips()
++ *    hook. We look up the interface the (first) virtual IP is installed on
++ *    and push the DNS servers/domains of all IKE_SAs using that interface to
++ *    systemd-resolved via its D-Bus API (SetLinkDNS, SetLinkDomains,
++ *    SetLinkDefaultRoute). Before the first change on a link, its current
++ *    per-link configuration is saved.
++ * 3. When the IKE_SA goes down, handle_vips(FALSE) is invoked. The entry is
++ *    removed and the link is reconfigured with the remaining data or, if no
++ *    IKE_SA uses it anymore, its original configuration is restored (or
++ *    reverted completely if it had none).
++ * IKEv2 IKE_SA rekeyings move the attributes to the new IKE_SA, we follow
++ * that via the ike_rekey() hook.
++ */
++
++#include <systemd/sd-bus.h>
++
++#include "resolved_handler.h"
++
++#include <net/if.h>
++#include <errno.h>
++#include <string.h>
++#include <stddef.h>
++#include <ctype.h>
++
++#include <daemon.h>
++#include <utils/debug.h>
++#include <collections/array.h>
++#include <collections/hashtable.h>
++#include <threading/mutex.h>
++
++#define RESOLVED_SERVICE	"org.freedesktop.resolve1"
++#define RESOLVED_PATH		"/org/freedesktop/resolve1"
++#define RESOLVED_MANAGER	"org.freedesktop.resolve1.Manager"
++#define RESOLVED_LINK		"org.freedesktop.resolve1.Link"
++
++/* timeout for D-Bus calls in microseconds */
++#define RESOLVED_TIMEOUT	(5 * 1000 * 1000)
++
++/* maximum length of a DNS name (without trailing dot) */
++#define MAX_DOMAIN_LEN		253
++
++typedef struct private_resolved_handler_t private_resolved_handler_t;
++
++/**
++ * Private data of a resolved_handler_t object.
++ */
++struct private_resolved_handler_t {
++
++	/**
++	 * Public interface
++	 */
++	resolved_handler_t public;
++
++	/**
++	 * Protects all data below and serializes D-Bus access
++	 */
++	mutex_t *mutex;
++
++	/**
++	 * IKE_SA unique ID => sa_entry_t
++	 */
++	hashtable_t *sas;
++
++	/**
++	 * Interface index => link_t
++	 */
++	hashtable_t *links;
++
++	/**
++	 * Fixed interface to use instead of the one of the virtual IP
++	 */
++	char *iface;
++
++	/**
++	 * DefaultRoute setting: -1 = auto, 0 = no, 1 = yes
++	 */
++	int default_route;
++
++	/**
++	 * Keep (append) DNS servers/domains originally configured on the link
++	 */
++	bool merge;
++
++	/**
++	 * Use received split DNS domains also as search domains
++	 */
++	bool search_domains;
++
++	/**
++	 * Request INTERNAL_DNS_DOMAIN (RFC 8598) from the server
++	 */
++	bool request_domains;
++
++	/**
++	 * Statically configured additional domains (domain_t*)
++	 */
++	array_t *static_domains;
++
++	/**
++	 * Whether we already checked for the conflicting resolve plugin
++	 */
++	bool checked_conflict;
++};
++
++/**
++ * A DNS domain as used by systemd-resolved
++ */
++typedef struct {
++	/** domain name, without trailing dot ("." for the root domain) */
++	char *name;
++	/** TRUE for a routing-only domain (~domain), FALSE for a search domain */
++	bool routing_only;
++} domain_t;
++
++/**
++ * DNS configuration received on an IKE_SA
++ */
++typedef struct {
++	/** unique ID of the IKE_SA */
++	u_int id;
++	/** received DNS servers, host_t* */
++	array_t *servers;
++	/** received domains, domain_t* */
++	array_t *domains;
++	/** interface index the data is installed on, 0 if not installed */
++	int ifindex;
++} sa_entry_t;
++
++/**
++ * A link (network interface) we modified in systemd-resolved
++ */
++typedef struct {
++	/** interface index */
++	int ifindex;
++	/** interface name, for logging */
++	char ifname[IF_NAMESIZE];
++	/** TRUE if the original configuration below could be read */
++	bool saved;
++	/** original DNS servers, host_t* */
++	array_t *dns;
++	/** original domains, domain_t* */
++	array_t *domains;
++	/** original DefaultRoute setting, -1 if unknown */
++	int default_route;
++} link_t;
++
++/*****************************************************************************
++ * Helpers for the data types
++ *****************************************************************************/
++
++static domain_t *domain_create(const char *name, size_t len, bool routing_only)
++{
++	domain_t *domain;
++
++	INIT(domain,
++		.name = strndup(name, len),
++		.routing_only = routing_only,
++	);
++	return domain;
++}
++
++static void domain_destroy(domain_t *domain)
++{
++	free(domain->name);
++	free(domain);
++}
++
++static void domain_destroy_cb(void *data, int idx, void *user)
++{
++	domain_destroy(data);
++}
++
++static void host_destroy_cb(void *data, int idx, void *user)
++{
++	host_t *host = data;
++
++	host->destroy(host);
++}
++
++static void sa_entry_destroy(sa_entry_t *entry)
++{
++	array_destroy_function(entry->servers, host_destroy_cb, NULL);
++	array_destroy_function(entry->domains, domain_destroy_cb, NULL);
++	free(entry);
++}
++
++static void link_destroy(link_t *link)
++{
++	array_destroy_function(link->dns, host_destroy_cb, NULL);
++	array_destroy_function(link->domains, domain_destroy_cb, NULL);
++	free(link);
++}
++
++/**
++ * Check if an array of host_t* contains the given address
++ */
++static bool has_host(array_t *array, host_t *host)
++{
++	enumerator_t *enumerator;
++	host_t *current;
++	bool found = FALSE;
++
++	enumerator = array_create_enumerator(array);
++	while (enumerator->enumerate(enumerator, &current))
++	{
++		if (current->ip_equals(current, host))
++		{
++			found = TRUE;
++			break;
++		}
++	}
++	enumerator->destroy(enumerator);
++	return found;
++}
++
++/**
++ * Add a domain to an array of borrowed domain_t* references, if it is not
++ * yet contained. If it is, a search domain takes precedence over a
++ * routing-only domain (resolved routes queries for search domains too).
++ */
++static void add_domain_ref(array_t *array, domain_t *domain)
++{
++	domain_t *current;
++	int i;
++
++	for (i = 0; i < array_count(array); i++)
++	{
++		array_get(array, i, &current);
++		if (strcaseeq(current->name, domain->name))
++		{
++			if (current->routing_only && !domain->routing_only)
++			{
++				array_remove(array, i, NULL);
++				array_insert(array, i, domain);
++			}
++			return;
++		}
++	}
++	array_insert(array, ARRAY_TAIL, domain);
++}
++
++/**
++ * Add a host to an array of borrowed host_t* references, if not contained
++ */
++static void add_host_ref(array_t *array, host_t *host)
++{
++	if (!has_host(array, host))
++	{
++		array_insert(array, ARRAY_TAIL, host);
++	}
++}
++
++/**
++ * Check if the given name is a syntactically acceptable DNS name
++ */
++static bool valid_domain(const char *name, size_t len)
++{
++	size_t i;
++
++	if (!len || len > MAX_DOMAIN_LEN || name[0] == '.')
++	{
++		return FALSE;
++	}
++	for (i = 0; i < len; i++)
++	{
++		if (!isalnum((u_char)name[i]) && name[i] != '-' && name[i] != '_' &&
++			name[i] != '.')
++		{
++			return FALSE;
++		}
++		if (name[i] == '.' && i + 1 < len && name[i + 1] == '.')
++		{
++			return FALSE;
++		}
++	}
++	return TRUE;
++}
++
++/**
++ * Parse a list of domain names (separated by comma and/or whitespace) into
++ * the given array (domain_t*). Returns the number of parsed domains, or -1
++ * if any of them was invalid.
++ */
++static int parse_domains(chunk_t data, bool routing_only, bool allow_tilde,
++						 array_t *array)
++{
++	const char *pos = data.ptr, *end = data.ptr + data.len, *start;
++	bool routing;
++	size_t len;
++	int count = 0;
++
++	while (pos < end)
++	{
++		while (pos < end && (*pos == ',' || isspace((u_char)*pos)))
++		{
++			pos++;
++		}
++		if (pos >= end)
++		{
++			break;
++		}
++		start = pos;
++		while (pos < end && *pos != ',' && !isspace((u_char)*pos))
++		{
++			pos++;
++		}
++		len = pos - start;
++		routing = routing_only;
++
++		if (allow_tilde && start[0] == '~')
++		{
++			routing = TRUE;
++			start++;
++			len--;
++			if (len == 1 && start[0] == '.')
++			{	/* "~." routes all queries to this link */
++				array_insert(array, ARRAY_TAIL, domain_create(".", 1, TRUE));
++				count++;
++				continue;
++			}
++		}
++		if (len > 1 && start[len - 1] == '.')
++		{	/* strip trailing dot of fully qualified names */
++			len--;
++		}
++		if (!valid_domain(start, len))
++		{
++			DBG1(DBG_IKE, "ignoring invalid DNS domain '%.*s'", (int)len, start);
++			return -1;
++		}
++		array_insert(array, ARRAY_TAIL, domain_create(start, len, routing));
++		count++;
++	}
++	return count;
++}
++
++/**
++ * Remove all domains contained in "remove" from "array" (both domain_t*)
++ */
++static void remove_domains(array_t *array, array_t *remove)
++{
++	domain_t *current, *domain;
++	int i, j;
++
++	for (i = 0; i < array_count(remove); i++)
++	{
++		array_get(remove, i, &domain);
++		for (j = 0; j < array_count(array); j++)
++		{
++			array_get(array, j, &current);
++			if (strcaseeq(current->name, domain->name) &&
++				current->routing_only == domain->routing_only)
++			{
++				array_remove(array, j, NULL);
++				domain_destroy(current);
++				break;
++			}
++		}
++	}
++}
++
++/*****************************************************************************
++ * systemd-resolved D-Bus interface
++ *****************************************************************************/
++
++/**
++ * Open a connection to the system bus
++ */
++static sd_bus *bus_open()
++{
++	sd_bus *bus = NULL;
++	int r;
++
++	r = sd_bus_open_system(&bus);
++	if (r < 0)
++	{
++		DBG1(DBG_IKE, "unable to connect to D-Bus system bus: %s",
++			 strerror(-r));
++		return NULL;
++	}
++	return bus;
++}
++
++/**
++ * Create a new method call on the resolved manager object for a link
++ */
++static sd_bus_message *new_link_call(sd_bus *bus, const char *method,
++									 int ifindex)
++{
++	sd_bus_message *m = NULL;
++
++	if (sd_bus_message_new_method_call(bus, &m, RESOLVED_SERVICE,
++							RESOLVED_PATH, RESOLVED_MANAGER, method) < 0 ||
++		sd_bus_message_append(m, "i", ifindex) < 0)
++	{
++		sd_bus_message_unref(m);
++		return NULL;
++	}
++	return m;
++}
++
++/**
++ * Send a method call (consumes the message) and log errors
++ */
++static bool bus_call(sd_bus *bus, sd_bus_message *m, const char *method,
++					 link_t *link)
++{
++	sd_bus_error error = SD_BUS_ERROR_NULL;
++	int r;
++
++	if (!m)
++	{
++		DBG1(DBG_IKE, "creating D-Bus message %s for %s failed", method,
++			 link->ifname);
++		return FALSE;
++	}
++	r = sd_bus_call(bus, m, RESOLVED_TIMEOUT, &error, NULL);
++	sd_bus_message_unref(m);
++	if (r < 0)
++	{
++		DBG1(DBG_IKE, "systemd-resolved %s on %s failed: %s", method,
++			 link->ifname, error.message ?: strerror(-r));
++		if (sd_bus_error_has_name(&error,
++				"org.freedesktop.DBus.Error.InteractiveAuthorizationRequired") ||
++			sd_bus_error_has_name(&error,
++				"org.freedesktop.DBus.Error.AccessDenied"))
++		{
++			static bool hinted = FALSE;
++
++			if (!hinted)
++			{	/* calls are serialized by the handler's mutex */
++				hinted = TRUE;
++				DBG1(DBG_IKE, "charon runs as unprivileged user, a polkit "
++					 "rule has to grant it the actions "
++					 "org.freedesktop.resolve1.set-dns-servers, "
++					 "set-domains, set-default-route and revert");
++			}
++		}
++		else if (sd_bus_error_has_name(&error,
++								  "org.freedesktop.resolve1.LinkBusy"))
++		{
++			DBG1(DBG_IKE, "interface %s is managed by systemd-networkd or "
++				 "is a loopback device, consider setting "
++				 "charon.install_virtual_ip_on to a dedicated interface",
++				 link->ifname);
++		}
++		sd_bus_error_free(&error);
++		return FALSE;
++	}
++	return TRUE;
++}
++
++/**
++ * Call SetLinkDNS with the given servers (host_t*)
++ */
++static bool set_link_dns(sd_bus *bus, link_t *link, array_t *servers)
++{
++	enumerator_t *enumerator;
++	sd_bus_message *m;
++	host_t *host;
++	chunk_t addr;
++	int r;
++
++	m = new_link_call(bus, "SetLinkDNS", link->ifindex);
++	if (m)
++	{
++		r = sd_bus_message_open_container(m, 'a', "(iay)");
++		enumerator = array_create_enumerator(servers);
++		while (r >= 0 && enumerator->enumerate(enumerator, &host))
++		{
++			addr = host->get_address(host);
++			r = sd_bus_message_open_container(m, 'r', "iay");
++			if (r >= 0)
++			{
++				r = sd_bus_message_append(m, "i", host->get_family(host));
++			}
++			if (r >= 0)
++			{
++				r = sd_bus_message_append_array(m, 'y', addr.ptr, addr.len);
++			}
++			if (r >= 0)
++			{
++				r = sd_bus_message_close_container(m);
++			}
++		}
++		enumerator->destroy(enumerator);
++		if (r >= 0)
++		{
++			r = sd_bus_message_close_container(m);
++		}
++		if (r < 0)
++		{
++			m = sd_bus_message_unref(m);
++		}
++	}
++	return bus_call(bus, m, "SetLinkDNS", link);
++}
++
++/**
++ * Call SetLinkDomains with the given domains (domain_t*)
++ */
++static bool set_link_domains(sd_bus *bus, link_t *link, array_t *domains)
++{
++	enumerator_t *enumerator;
++	sd_bus_message *m;
++	domain_t *domain;
++	int r;
++
++	m = new_link_call(bus, "SetLinkDomains", link->ifindex);
++	if (m)
++	{
++		r = sd_bus_message_open_container(m, 'a', "(sb)");
++		enumerator = array_create_enumerator(domains);
++		while (r >= 0 && enumerator->enumerate(enumerator, &domain))
++		{
++			r = sd_bus_message_append(m, "(sb)", domain->name,
++									  (int)domain->routing_only);
++		}
++		enumerator->destroy(enumerator);
++		if (r >= 0)
++		{
++			r = sd_bus_message_close_container(m);
++		}
++		if (r < 0)
++		{
++			m = sd_bus_message_unref(m);
++		}
++	}
++	return bus_call(bus, m, "SetLinkDomains", link);
++}
++
++/**
++ * Call SetLinkDefaultRoute
++ */
++static bool set_link_default_route(sd_bus *bus, link_t *link, bool enable)
++{
++	sd_bus_message *m;
++
++	m = new_link_call(bus, "SetLinkDefaultRoute", link->ifindex);
++	if (m && sd_bus_message_append(m, "b", (int)enable) < 0)
++	{
++		m = sd_bus_message_unref(m);
++	}
++	return bus_call(bus, m, "SetLinkDefaultRoute", link);
++}
++
++/**
++ * Call RevertLink
++ */
++static bool revert_link(sd_bus *bus, link_t *link)
++{
++	return bus_call(bus, new_link_call(bus, "RevertLink", link->ifindex),
++					"RevertLink", link);
++}
++
++/**
++ * Read the current per-link configuration from resolved, so it can be
++ * restored later.
++ */
++static void save_link(sd_bus *bus, link_t *link)
++{
++	sd_bus_error error = SD_BUS_ERROR_NULL;
++	sd_bus_message *reply = NULL;
++	const char *str;
++	const void *ptr;
++	char *path = NULL;
++	size_t len;
++	host_t *host;
++	int r, family, routing, def;
++
++	r = sd_bus_call_method(bus, RESOLVED_SERVICE, RESOLVED_PATH,
++						   RESOLVED_MANAGER, "GetLink", &error, &reply, "i",
++						   link->ifindex);
++	if (r >= 0)
++	{
++		r = sd_bus_message_read(reply, "o", &str);
++		if (r >= 0)
++		{
++			path = strdup(str);
++		}
++	}
++	reply = sd_bus_message_unref(reply);
++	if (r < 0)
++	{
++		goto failed;
++	}
++
++	/* DNS servers */
++	r = sd_bus_get_property(bus, RESOLVED_SERVICE, path, RESOLVED_LINK,
++							"DNS", &error, &reply, "a(iay)");
++	if (r >= 0)
++	{
++		r = sd_bus_message_enter_container(reply, 'a', "(iay)");
++	}
++	while (r >= 0 &&
++		   (r = sd_bus_message_enter_container(reply, 'r', "iay")) > 0)
++	{
++		r = sd_bus_message_read(reply, "i", &family);
++		if (r >= 0)
++		{
++			r = sd_bus_message_read_array(reply, 'y', &ptr, &len);
++		}
++		if (r >= 0)
++		{
++			r = sd_bus_message_exit_container(reply);
++		}
++		if (r >= 0 &&
++			((family == AF_INET && len == 4) ||
++			 (family == AF_INET6 && len == 16)))
++		{
++			host = host_create_from_chunk(family,
++										  chunk_create((u_char*)ptr, len), 0);
++			if (host)
++			{
++				array_insert(link->dns, ARRAY_TAIL, host);
++			}
++		}
++	}
++	reply = sd_bus_message_unref(reply);
++	if (r < 0)
++	{
++		goto failed;
++	}
++
++	/* domains */
++	r = sd_bus_get_property(bus, RESOLVED_SERVICE, path, RESOLVED_LINK,
++							"Domains", &error, &reply, "a(sb)");
++	if (r >= 0)
++	{
++		r = sd_bus_message_enter_container(reply, 'a', "(sb)");
++	}
++	while (r >= 0 &&
++		   (r = sd_bus_message_read(reply, "(sb)", &str, &routing)) > 0)
++	{
++		array_insert(link->domains, ARRAY_TAIL,
++					 domain_create(str, strlen(str), routing));
++	}
++	reply = sd_bus_message_unref(reply);
++	if (r < 0)
++	{
++		goto failed;
++	}
++
++	/* DefaultRoute (optional, older versions don't have it) */
++	if (sd_bus_get_property_trivial(bus, RESOLVED_SERVICE, path,
++							RESOLVED_LINK, "DefaultRoute", NULL, 'b', &def) >= 0)
++	{
++		link->default_route = def ? 1 : 0;
++	}
++	link->saved = TRUE;
++	DBG2(DBG_IKE, "saved resolved configuration of %s (%d DNS servers, "
++		 "%d domains)", link->ifname, array_count(link->dns),
++		 array_count(link->domains));
++	free(path);
++	return;
++
++failed:
++	DBG1(DBG_IKE, "reading resolved configuration of %s failed: %s, will "
++		 "revert it completely later", link->ifname,
++		 error.message ?: strerror(-r));
++	sd_bus_error_free(&error);
++	array_destroy_function(link->dns, host_destroy_cb, NULL);
++	array_destroy_function(link->domains, domain_destroy_cb, NULL);
++	link->dns = array_create(0, 0);
++	link->domains = array_create(0, 0);
++	free(path);
++}
++
++/**
++ * Restore the original configuration of a link
++ */
++static void restore_link(sd_bus *bus, link_t *link)
++{
++	if (!link->saved ||
++		(!array_count(link->dns) && !array_count(link->domains)))
++	{
++		DBG1(DBG_IKE, "reverting systemd-resolved configuration of %s",
++			 link->ifname);
++		revert_link(bus, link);
++		return;
++	}
++	DBG1(DBG_IKE, "restoring original systemd-resolved configuration of %s",
++		 link->ifname);
++	set_link_dns(bus, link, link->dns);
++	set_link_domains(bus, link, link->domains);
++	if (link->default_route >= 0)
++	{
++		set_link_default_route(bus, link, link->default_route);
++	}
++}
++
++/*****************************************************************************
++ * Link management
++ *****************************************************************************/
++
++/**
++ * Get the link entry for an interface, create (and save its state) if needed
++ */
++static link_t *get_link(private_resolved_handler_t *this, sd_bus *bus,
++						int ifindex, const char *ifname)
++{
++	link_t *link;
++
++	link = this->links->get(this->links, (void*)(uintptr_t)ifindex);
++	if (!link)
++	{
++		INIT(link,
++			.ifindex = ifindex,
++			.dns = array_create(0, 0),
++			.domains = array_create(0, 0),
++			.default_route = -1,
++		);
++		snprintf(link->ifname, sizeof(link->ifname), "%s", ifname);
++		save_link(bus, link);
++		this->links->put(this->links, (void*)(uintptr_t)ifindex, link);
++	}
++	return link;
++}
++
++/**
++ * Push the combined configuration of all IKE_SAs using the given link to
++ * resolved, or restore the original configuration if none uses it anymore.
++ */
++static void update_link(private_resolved_handler_t *this, sd_bus *bus,
++						int ifindex)
++{
++	enumerator_t *enumerator, *inner;
++	array_t *servers, *domains;
++	sa_entry_t *entry;
++	domain_t *domain;
++	host_t *host;
++	link_t *link;
++	bool def, split = FALSE;
++
++	link = this->links->get(this->links, (void*)(uintptr_t)ifindex);
++	if (!link)
++	{
++		return;
++	}
++	servers = array_create(0, 0);
++	domains = array_create(0, 0);
++
++	enumerator = this->sas->create_enumerator(this->sas);
++	while (enumerator->enumerate(enumerator, NULL, &entry))
++	{
++		if (entry->ifindex != ifindex)
++		{
++			continue;
++		}
++		inner = array_create_enumerator(entry->servers);
++		while (inner->enumerate(inner, &host))
++		{
++			add_host_ref(servers, host);
++		}
++		inner->destroy(inner);
++		inner = array_create_enumerator(entry->domains);
++		while (inner->enumerate(inner, &domain))
++		{
++			add_domain_ref(domains, domain);
++			split = TRUE;
++		}
++		inner->destroy(inner);
++	}
++	enumerator->destroy(enumerator);
++
++	if (!array_count(servers))
++	{
++		restore_link(bus, link);
++		this->links->remove(this->links, (void*)(uintptr_t)ifindex);
++		link_destroy(link);
++		array_destroy(servers);
++		array_destroy(domains);
++		return;
++	}
++
++	enumerator = array_create_enumerator(this->static_domains);
++	while (enumerator->enumerate(enumerator, &domain))
++	{
++		add_domain_ref(domains, domain);
++	}
++	enumerator->destroy(enumerator);
++
++	if (this->merge)
++	{
++		enumerator = array_create_enumerator(link->dns);
++		while (enumerator->enumerate(enumerator, &host))
++		{
++			add_host_ref(servers, host);
++		}
++		enumerator->destroy(enumerator);
++		enumerator = array_create_enumerator(link->domains);
++		while (enumerator->enumerate(enumerator, &domain))
++		{
++			add_domain_ref(domains, domain);
++		}
++		enumerator->destroy(enumerator);
++	}
++
++	/* with split DNS domains from the server, resolved should only route
++	 * queries for these domains to this link, otherwise all queries */
++	def = this->default_route < 0 ? !split : this->default_route;
++
++	enumerator = array_create_enumerator(servers);
++	while (enumerator->enumerate(enumerator, &host))
++	{
++		DBG1(DBG_IKE, "installing DNS server %H on %s via systemd-resolved",
++			 host, link->ifname);
++	}
++	enumerator->destroy(enumerator);
++	enumerator = array_create_enumerator(domains);
++	while (enumerator->enumerate(enumerator, &domain))
++	{
++		DBG1(DBG_IKE, "installing DNS domain %s%s on %s via systemd-resolved",
++			 domain->routing_only ? "~" : "", domain->name, link->ifname);
++	}
++	enumerator->destroy(enumerator);
++	DBG1(DBG_IKE, "setting DNS default route on %s to %s", link->ifname,
++		 def ? "yes" : "no");
++
++	set_link_dns(bus, link, servers);
++	set_link_domains(bus, link, domains);
++	set_link_default_route(bus, link, def);
++
++	array_destroy(servers);
++	array_destroy(domains);
++}
++
++/**
++ * Find the interface to install DNS configuration of an IKE_SA on
++ */
++static int find_interface(private_resolved_handler_t *this, ike_sa_t *ike_sa,
++						  char ifname[IF_NAMESIZE])
++{
++	enumerator_t *enumerator;
++	host_t *vip;
++	char *name;
++	int ifindex = 0;
++
++	if (this->iface)
++	{
++		ifindex = if_nametoindex(this->iface);
++		if (!ifindex)
++		{
++			DBG1(DBG_IKE, "configured interface '%s' for DNS not found",
++				 this->iface);
++		}
++		snprintf(ifname, IF_NAMESIZE, "%s", this->iface);
++		return ifindex;
++	}
++
++	enumerator = ike_sa->create_virtual_ip_enumerator(ike_sa, TRUE);
++	while (!ifindex && enumerator->enumerate(enumerator, &vip))
++	{
++		if (charon->kernel->get_interface(charon->kernel, vip, &name))
++		{
++			ifindex = if_nametoindex(name);
++			if (ifindex)
++			{
++				DBG2(DBG_IKE, "virtual IP %H is installed on %s (index %d)",
++					 vip, name, ifindex);
++				snprintf(ifname, IF_NAMESIZE, "%s", name);
++			}
++			free(name);
++		}
++		else
++		{
++			DBG1(DBG_IKE, "unable to determine interface of virtual IP %H",
++				 vip);
++		}
++	}
++	enumerator->destroy(enumerator);
++	return ifindex;
++}
++
++/*****************************************************************************
++ * attribute_handler_t
++ *****************************************************************************/
++
++/**
++ * Get the entry for an IKE_SA, optionally create it
++ */
++static sa_entry_t *get_entry(private_resolved_handler_t *this,
++							 ike_sa_t *ike_sa, bool create)
++{
++	sa_entry_t *entry;
++	u_int id = ike_sa->get_unique_id(ike_sa);
++
++	entry = this->sas->get(this->sas, (void*)(uintptr_t)id);
++	if (!entry && create)
++	{
++		INIT(entry,
++			.id = id,
++			.servers = array_create(0, 0),
++			.domains = array_create(0, 0),
++		);
++		this->sas->put(this->sas, (void*)(uintptr_t)id, entry);
++	}
++	return entry;
++}
++
++/**
++ * Parse a DNS server attribute
++ */
++static host_t *parse_server(configuration_attribute_type_t type, chunk_t data)
++{
++	host_t *host = NULL;
++
++	switch (type)
++	{
++		case INTERNAL_IP4_DNS:
++			if (data.len == 4)
++			{
++				host = host_create_from_chunk(AF_INET, data, 0);
++			}
++			break;
++		case INTERNAL_IP6_DNS:
++			if (data.len == 16)
++			{
++				host = host_create_from_chunk(AF_INET6, data, 0);
++			}
++			break;
++		default:
++			return NULL;
++	}
++	if (host && host->is_anyaddr(host))
++	{
++		host->destroy(host);
++		host = NULL;
++	}
++	return host;
++}
++
++/**
++ * Parse a domain attribute, returns NULL if invalid or not a domain attribute
++ */
++static array_t *parse_domain_attr(private_resolved_handler_t *this,
++								  configuration_attribute_type_t type,
++								  chunk_t data)
++{
++	array_t *domains;
++	bool routing_only;
++
++	switch (type)
++	{
++		case INTERNAL_DNS_DOMAIN:	/* RFC 8598 split DNS */
++		case UNITY_SPLITDNS_NAME:	/* Cisco Unity split DNS */
++			routing_only = !this->search_domains;
++			break;
++		case UNITY_DEF_DOMAIN:		/* Cisco Unity default domain */
++			routing_only = FALSE;
++			break;
++		default:
++			return NULL;
++	}
++	domains = array_create(0, 0);
++	if (parse_domains(data, routing_only, FALSE, domains) <= 0)
++	{
++		array_destroy_function(domains, domain_destroy_cb, NULL);
++		return NULL;
++	}
++	return domains;
++}
++
++METHOD(attribute_handler_t, handle, bool,
++	private_resolved_handler_t *this, ike_sa_t *ike_sa,
++	configuration_attribute_type_t type, chunk_t data)
++{
++	sa_entry_t *entry;
++	array_t *domains;
++	domain_t *domain;
++	host_t *server;
++
++	server = parse_server(type, data);
++	if (server)
++	{
++		this->mutex->lock(this->mutex);
++		entry = get_entry(this, ike_sa, TRUE);
++		if (has_host(entry->servers, server))
++		{
++			server->destroy(server);
++		}
++		else
++		{
++			DBG1(DBG_IKE, "received DNS server %H", server);
++			array_insert(entry->servers, ARRAY_TAIL, server);
++		}
++		this->mutex->unlock(this->mutex);
++		return TRUE;
++	}
++
++	domains = parse_domain_attr(this, type, data);
++	if (domains)
++	{
++		this->mutex->lock(this->mutex);
++		entry = get_entry(this, ike_sa, TRUE);
++		while (array_remove(domains, ARRAY_HEAD, &domain))
++		{
++			DBG1(DBG_IKE, "received DNS domain %s%s",
++				 domain->routing_only ? "~" : "", domain->name);
++			array_insert(entry->domains, ARRAY_TAIL, domain);
++		}
++		this->mutex->unlock(this->mutex);
++		array_destroy(domains);
++		return TRUE;
++	}
++	return FALSE;
++}
++
++METHOD(attribute_handler_t, release, void,
++	private_resolved_handler_t *this, ike_sa_t *ike_sa,
++	configuration_attribute_type_t type, chunk_t data)
++{
++	sa_entry_t *entry;
++	array_t *domains;
++	host_t *server, *current;
++	sd_bus *bus;
++	bool changed = FALSE;
++	int i;
++
++	this->mutex->lock(this->mutex);
++	entry = get_entry(this, ike_sa, FALSE);
++	if (!entry)
++	{	/* usually already removed by handle_vips(FALSE) */
++		this->mutex->unlock(this->mutex);
++		return;
++	}
++	server = parse_server(type, data);
++	if (server)
++	{
++		for (i = 0; i < array_count(entry->servers); i++)
++		{
++			array_get(entry->servers, i, &current);
++			if (current->ip_equals(current, server))
++			{
++				array_remove(entry->servers, i, NULL);
++				current->destroy(current);
++				changed = TRUE;
++				break;
++			}
++		}
++		server->destroy(server);
++	}
++	else
++	{
++		domains = parse_domain_attr(this, type, data);
++		if (domains)
++		{
++			remove_domains(entry->domains, domains);
++			array_destroy_function(domains, domain_destroy_cb, NULL);
++			changed = TRUE;
++		}
++	}
++	if (changed && entry->ifindex)
++	{
++		bus = bus_open();
++		if (bus)
++		{
++			update_link(this, bus, entry->ifindex);
++			sd_bus_flush_close_unref(bus);
++		}
++	}
++	if (!array_count(entry->servers) && !array_count(entry->domains))
++	{
++		this->sas->remove(this->sas, (void*)(uintptr_t)entry->id);
++		sa_entry_destroy(entry);
++	}
++	this->mutex->unlock(this->mutex);
++}
++
++/**
++ * Attribute enumerator for the attributes we request
++ */
++typedef struct {
++	/** implements enumerator_t */
++	enumerator_t public;
++	/** attribute types to request */
++	configuration_attribute_type_t types[3];
++	/** number of types */
++	int count;
++	/** current position */
++	int pos;
++} attribute_enumerator_t;
++
++METHOD(enumerator_t, attribute_enumerate, bool,
++	attribute_enumerator_t *this, va_list args)
++{
++	configuration_attribute_type_t *type;
++	chunk_t *data;
++
++	VA_ARGS_VGET(args, type, data);
++	if (this->pos < this->count)
++	{
++		*type = this->types[this->pos++];
++		*data = chunk_empty;
++		return TRUE;
++	}
++	return FALSE;
++}
++
++/**
++ * Check if a list has a host of given family
++ */
++static bool has_host_family(linked_list_t *list, int family)
++{
++	enumerator_t *enumerator;
++	host_t *host;
++	bool found = FALSE;
++
++	enumerator = list->create_enumerator(list);
++	while (enumerator->enumerate(enumerator, &host))
++	{
++		if (host->get_family(host) == family)
++		{
++			found = TRUE;
++			break;
++		}
++	}
++	enumerator->destroy(enumerator);
++	return found;
++}
++
++/**
++ * Warn once if the resolve plugin is loaded too, as it competes for the same
++ * attributes (the handler registered first wins)
++ */
++static void check_conflict(private_resolved_handler_t *this)
++{
++	enumerator_t *enumerator;
++	char *name;
++
++	if (this->checked_conflict)
++	{
++		return;
++	}
++	this->checked_conflict = TRUE;
++	enumerator = enumerator_create_token(
++					lib->plugins->loaded_plugins(lib->plugins), " ", "");
++	while (enumerator->enumerate(enumerator, &name))
++	{
++		if (streq(name, "resolve"))
++		{
++			DBG1(DBG_CFG, "the 'resolve' plugin is loaded too, disable it "
++				 "(charon.plugins.resolve.load = no) so that DNS attributes "
++				 "are handled by the 'resolved' plugin");
++		}
++	}
++	enumerator->destroy(enumerator);
++}
++
++METHOD(attribute_handler_t, create_attribute_enumerator, enumerator_t*,
++	private_resolved_handler_t *this, ike_sa_t *ike_sa, linked_list_t *vips)
++{
++	attribute_enumerator_t *enumerator;
++
++	check_conflict(this);
++
++	INIT(enumerator,
++		.public = {
++			.enumerate = enumerator_enumerate_default,
++			.venumerate = _attribute_enumerate,
++			.destroy = (void*)free,
++		},
++	);
++	if (has_host_family(vips, AF_INET))
++	{
++		enumerator->types[enumerator->count++] = INTERNAL_IP4_DNS;
++	}
++	if (has_host_family(vips, AF_INET6))
++	{
++		enumerator->types[enumerator->count++] = INTERNAL_IP6_DNS;
++	}
++	if (enumerator->count && this->request_domains &&
++		ike_sa->get_version(ike_sa) == IKEV2)
++	{	/* RFC 8598, only defined for IKEv2 */
++		enumerator->types[enumerator->count++] = INTERNAL_DNS_DOMAIN;
++	}
++	return &enumerator->public;
++}
++
++/*****************************************************************************
++ * listener_t
++ *****************************************************************************/
++
++/**
++ * Install the DNS configuration of an IKE_SA after its VIPs got installed
++ */
++static void install(private_resolved_handler_t *this, ike_sa_t *ike_sa)
++{
++	char ifname[IF_NAMESIZE] = "";
++	sa_entry_t *entry;
++	sd_bus *bus;
++	int ifindex, old;
++
++	this->mutex->lock(this->mutex);
++	entry = get_entry(this, ike_sa, FALSE);
++	if (!entry || !array_count(entry->servers))
++	{
++		if (entry)
++		{
++			DBG1(DBG_IKE, "no DNS servers received, ignoring DNS domains");
++		}
++		this->mutex->unlock(this->mutex);
++		return;
++	}
++	ifindex = find_interface(this, ike_sa, ifname);
++	if (!ifindex)
++	{
++		DBG1(DBG_IKE, "no interface found to install DNS configuration on, "
++			 "is a virtual IP installed?");
++		this->mutex->unlock(this->mutex);
++		return;
++	}
++	bus = bus_open();
++	if (!bus)
++	{
++		this->mutex->unlock(this->mutex);
++		return;
++	}
++	old = entry->ifindex;
++	entry->ifindex = ifindex;
++	if (old && old != ifindex)
++	{
++		update_link(this, bus, old);
++	}
++	get_link(this, bus, ifindex, ifname);
++	update_link(this, bus, ifindex);
++	sd_bus_flush_close_unref(bus);
++	this->mutex->unlock(this->mutex);
++}
++
++/**
++ * Remove the DNS configuration of an IKE_SA
++ */
++static void uninstall(private_resolved_handler_t *this, ike_sa_t *ike_sa)
++{
++	sa_entry_t *entry;
++	sd_bus *bus;
++	u_int id;
++
++	id = ike_sa->get_unique_id(ike_sa);
++	this->mutex->lock(this->mutex);
++	entry = this->sas->remove(this->sas, (void*)(uintptr_t)id);
++	if (entry)
++	{
++		if (entry->ifindex)
++		{
++			bus = bus_open();
++			if (bus)
++			{
++				update_link(this, bus, entry->ifindex);
++				sd_bus_flush_close_unref(bus);
++			}
++		}
++		sa_entry_destroy(entry);
++	}
++	this->mutex->unlock(this->mutex);
++}
++
++/**
++ * Get the private object from the embedded listener_t (which is not the
++ * first member, so METHOD() can't simply cast it)
++ */
++static private_resolved_handler_t *from_listener(listener_t *listener)
++{
++	return (private_resolved_handler_t*)((char*)listener -
++						offsetof(private_resolved_handler_t, public.listener));
++}
++
++static bool handle_vips(listener_t *listener, ike_sa_t *ike_sa, bool handle)
++{
++	private_resolved_handler_t *this = from_listener(listener);
++
++	if (handle)
++	{
++		install(this, ike_sa);
++	}
++	else
++	{
++		uninstall(this, ike_sa);
++	}
++	return TRUE;
++}
++
++static bool ike_rekey(listener_t *listener, ike_sa_t *old, ike_sa_t *new)
++{
++	private_resolved_handler_t *this = from_listener(listener);
++	sa_entry_t *entry, *existing;
++	u_int id;
++
++	/* the attributes (and VIPs) are moved to the new IKE_SA */
++	this->mutex->lock(this->mutex);
++	entry = this->sas->remove(this->sas,
++							  (void*)(uintptr_t)old->get_unique_id(old));
++	if (entry)
++	{
++		id = new->get_unique_id(new);
++		entry->id = id;
++		existing = this->sas->put(this->sas, (void*)(uintptr_t)id, entry);
++		if (existing)
++		{
++			sa_entry_destroy(existing);
++		}
++	}
++	this->mutex->unlock(this->mutex);
++	return TRUE;
++}
++
++/*****************************************************************************
++ * Construction/destruction
++ *****************************************************************************/
++
++METHOD(resolved_handler_t, destroy, void,
++	private_resolved_handler_t *this)
++{
++	enumerator_t *enumerator;
++	sa_entry_t *entry;
++	link_t *link;
++	sd_bus *bus;
++
++	this->mutex->lock(this->mutex);
++	bus = this->links->get_count(this->links) ? bus_open() : NULL;
++	enumerator = this->links->create_enumerator(this->links);
++	while (enumerator->enumerate(enumerator, NULL, &link))
++	{
++		if (bus)
++		{
++			restore_link(bus, link);
++		}
++		link_destroy(link);
++	}
++	enumerator->destroy(enumerator);
++	if (bus)
++	{
++		sd_bus_flush_close_unref(bus);
++	}
++	enumerator = this->sas->create_enumerator(this->sas);
++	while (enumerator->enumerate(enumerator, NULL, &entry))
++	{
++		sa_entry_destroy(entry);
++	}
++	enumerator->destroy(enumerator);
++	this->mutex->unlock(this->mutex);
++
++	this->links->destroy(this->links);
++	this->sas->destroy(this->sas);
++	array_destroy_function(this->static_domains, domain_destroy_cb, NULL);
++	this->mutex->destroy(this->mutex);
++	free(this);
++}
++
++/**
++ * Parse the default_route option
++ */
++static int parse_default_route(char *value)
++{
++	if (!value || strcaseeq(value, "auto"))
++	{
++		return -1;
++	}
++	return settings_value_as_bool(value, FALSE) ? 1 : 0;
++}
++
++/*
++ * See header
++ */
++resolved_handler_t *resolved_handler_create()
++{
++	private_resolved_handler_t *this;
++	char *domains;
++
++	INIT(this,
++		.public = {
++			.handler = {
++				.handle = _handle,
++				.release = _release,
++				.create_attribute_enumerator = _create_attribute_enumerator,
++			},
++			.listener = {
++				.handle_vips = handle_vips,
++				.ike_rekey = ike_rekey,
++			},
++			.destroy = _destroy,
++		},
++		.mutex = mutex_create(MUTEX_TYPE_DEFAULT),
++		.sas = hashtable_create(hashtable_hash_ptr, hashtable_equals_ptr, 8),
++		.links = hashtable_create(hashtable_hash_ptr, hashtable_equals_ptr, 4),
++		.static_domains = array_create(0, 0),
++		.iface = lib->settings->get_str(lib->settings,
++								"%s.plugins.resolved.interface", NULL, lib->ns),
++		.default_route = parse_default_route(lib->settings->get_str(
++								lib->settings,
++								"%s.plugins.resolved.default_route", "auto",
++								lib->ns)),
++		.merge = lib->settings->get_bool(lib->settings,
++								"%s.plugins.resolved.merge", FALSE, lib->ns),
++		.search_domains = lib->settings->get_bool(lib->settings,
++								"%s.plugins.resolved.search_domains", FALSE,
++								lib->ns),
++		.request_domains = lib->settings->get_bool(lib->settings,
++								"%s.plugins.resolved.request_domains", TRUE,
++								lib->ns),
++	);
++
++	domains = lib->settings->get_str(lib->settings,
++								"%s.plugins.resolved.domains", NULL, lib->ns);
++	if (domains &&
++		parse_domains(chunk_from_str(domains), FALSE, TRUE,
++					  this->static_domains) < 0)
++	{
++		DBG1(DBG_CFG, "invalid value for %s.plugins.resolved.domains",
++			 lib->ns);
++	}
++
++	DBG1(DBG_CFG, "installing DNS servers via systemd-resolved on %s",
++		 this->iface ?: "the interface of the virtual IP");
++	return &this->public;
++}
+diff --git a/src/libcharon/plugins/resolved/resolved_handler.h b/src/libcharon/plugins/resolved/resolved_handler.h
+new file mode 100644
+index 0000000..efe73a8
+--- /dev/null
++++ b/src/libcharon/plugins/resolved/resolved_handler.h
+@@ -0,0 +1,56 @@
++/*
++ * Copyright (C) 2026 strongswan-resolved contributors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation; either version 2 of the License, or (at your
++ * option) any later version.  See <http://www.fsf.org/copyleft/gpl.txt>.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++ * or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++ * for more details.
++ */
++
++/**
++ * @defgroup resolved_handler resolved_handler
++ * @{ @ingroup resolved
++ */
++
++#ifndef RESOLVED_HANDLER_H_
++#define RESOLVED_HANDLER_H_
++
++#include <attributes/attribute_handler.h>
++#include <bus/listeners/listener.h>
++
++typedef struct resolved_handler_t resolved_handler_t;
++
++/**
++ * Attribute handler that pushes received DNS servers and domains to
++ * systemd-resolved (via D-Bus), on the interface that carries the
++ * virtual IP of the IKE_SA.
++ */
++struct resolved_handler_t {
++
++	/**
++	 * Implements the attribute_handler_t interface.
++	 */
++	attribute_handler_t handler;
++
++	/**
++	 * Implements the listener_t interface (handle_vips/ike_rekey hooks).
++	 */
++	listener_t listener;
++
++	/**
++	 * Destroy a resolved_handler_t, reverting all links still configured.
++	 */
++	void (*destroy)(resolved_handler_t *this);
++};
++
++/**
++ * Create a resolved_handler instance.
++ */
++resolved_handler_t *resolved_handler_create();
++
++#endif /** RESOLVED_HANDLER_H_ @}*/
+diff --git a/src/libcharon/plugins/resolved/resolved_plugin.c b/src/libcharon/plugins/resolved/resolved_plugin.c
+new file mode 100644
+index 0000000..c9f8dfc
+--- /dev/null
++++ b/src/libcharon/plugins/resolved/resolved_plugin.c
+@@ -0,0 +1,107 @@
++/*
++ * Copyright (C) 2026 strongswan-resolved contributors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation; either version 2 of the License, or (at your
++ * option) any later version.  See <http://www.fsf.org/copyleft/gpl.txt>.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++ * or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++ * for more details.
++ */
++
++#include "resolved_plugin.h"
++#include "resolved_handler.h"
++
++#include <daemon.h>
++
++typedef struct private_resolved_plugin_t private_resolved_plugin_t;
++
++/**
++ * Private data of the resolved plugin
++ */
++struct private_resolved_plugin_t {
++
++	/**
++	 * Implements plugin interface
++	 */
++	resolved_plugin_t public;
++
++	/**
++	 * Attribute handler / listener
++	 */
++	resolved_handler_t *handler;
++};
++
++METHOD(plugin_t, get_name, char*,
++	private_resolved_plugin_t *this)
++{
++	return "resolved";
++}
++
++/**
++ * Register/unregister attribute handler and bus listener
++ */
++static bool plugin_cb(private_resolved_plugin_t *this,
++					  plugin_feature_t *feature, bool reg, void *cb_data)
++{
++	if (reg)
++	{
++		charon->attributes->add_handler(charon->attributes,
++										&this->handler->handler);
++		charon->bus->add_listener(charon->bus, &this->handler->listener);
++	}
++	else
++	{
++		charon->bus->remove_listener(charon->bus, &this->handler->listener);
++		charon->attributes->remove_handler(charon->attributes,
++										   &this->handler->handler);
++	}
++	return TRUE;
++}
++
++METHOD(plugin_t, get_features, int,
++	private_resolved_plugin_t *this, plugin_feature_t *features[])
++{
++	static plugin_feature_t f[] = {
++		PLUGIN_CALLBACK((plugin_feature_callback_t)plugin_cb, NULL),
++			PLUGIN_PROVIDE(CUSTOM, "resolved"),
++	};
++	*features = f;
++	return countof(f);
++}
++
++METHOD(plugin_t, destroy, void,
++	private_resolved_plugin_t *this)
++{
++	this->handler->destroy(this->handler);
++	free(this);
++}
++
++/*
++ * See header
++ */
++PLUGIN_DEFINE(resolved)
++{
++	private_resolved_plugin_t *this;
++
++	/* note: systemd-resolved allows these D-Bus calls only for root, or via
++	 * polkit (actions org.freedesktop.resolve1.set-dns-servers, set-domains,
++	 * set-default-route and revert) if charon runs as unprivileged user.
++	 * Capabilities like CAP_NET_ADMIN are not considered. */
++
++	INIT(this,
++		.public = {
++			.plugin = {
++				.get_name = _get_name,
++				.get_features = _get_features,
++				.destroy = _destroy,
++			},
++		},
++		.handler = resolved_handler_create(),
++	);
++
++	return &this->public.plugin;
++}
+diff --git a/src/libcharon/plugins/resolved/resolved_plugin.h b/src/libcharon/plugins/resolved/resolved_plugin.h
+new file mode 100644
+index 0000000..5cedfc6
+--- /dev/null
++++ b/src/libcharon/plugins/resolved/resolved_plugin.h
+@@ -0,0 +1,42 @@
++/*
++ * Copyright (C) 2026 strongswan-resolved contributors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation; either version 2 of the License, or (at your
++ * option) any later version.  See <http://www.fsf.org/copyleft/gpl.txt>.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++ * or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++ * for more details.
++ */
++
++/**
++ * @defgroup resolved resolved
++ * @ingroup cplugins
++ *
++ * @defgroup resolved_plugin resolved_plugin
++ * @{ @ingroup resolved
++ */
++
++#ifndef RESOLVED_PLUGIN_H_
++#define RESOLVED_PLUGIN_H_
++
++#include <plugins/plugin.h>
++
++typedef struct resolved_plugin_t resolved_plugin_t;
++
++/**
++ * Plugin that installs received DNS servers/domains via systemd-resolved
++ * on the interface the virtual IP was installed on.
++ */
++struct resolved_plugin_t {
++
++	/**
++	 * Implements plugin interface.
++	 */
++	plugin_t plugin;
++};
++
++#endif /** RESOLVED_PLUGIN_H_ @}*/

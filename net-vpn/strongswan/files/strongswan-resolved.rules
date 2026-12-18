@@ -1,0 +1,12 @@
+// Allow the strongSwan IKE daemon (charon), which runs as the unprivileged
+// user "ipsec", to configure DNS servers/domains via systemd-resolved
+// (used by the resolved plugin).
+polkit.addRule(function(action, subject) {
+	if (subject.user == "ipsec" &&
+		(action.id == "org.freedesktop.resolve1.set-dns-servers" ||
+		 action.id == "org.freedesktop.resolve1.set-domains" ||
+		 action.id == "org.freedesktop.resolve1.set-default-route" ||
+		 action.id == "org.freedesktop.resolve1.revert")) {
+		return polkit.Result.YES;
+	}
+});
